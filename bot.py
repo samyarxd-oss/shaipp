@@ -24,9 +24,11 @@ import sqlite3
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+BOT_USERNAME = "shiper_robot"
 CHANNEL_USERNAME = "Magic_playlist"
 MAIN_CHAT_LINK = "https://t.me/emamfam"
 BUTTON_TEXT = "خواستی بیا گپ اصلی ما خوش میگذره🗣"
+ADD_TO_GROUP_TEXT = "➕ افزودن ربات به گروه"
 MIN_MEMBERS = 2
 COOLDOWN_SECONDS = 60
 MESSAGES_FILE = "messages.json"
@@ -205,6 +207,12 @@ def make_keyboard():
     return InlineKeyboardMarkup([[button]])
 
 
+def make_start_keyboard():
+    add_url = f"https://t.me/{BOT_USERNAME}?startgroup=true&admin=invite_users"
+    button = InlineKeyboardButton(text=ADD_TO_GROUP_TEXT, url=add_url)
+    return InlineKeyboardMarkup([[button]])
+
+
 async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, uid: int) -> bool:
     try:
         member = await context.bot.get_chat_member(chat_id="@" + CHANNEL_USERNAME, user_id=uid)
@@ -273,7 +281,11 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg:
         return
-    await msg.reply_text(START_TEXT, disable_web_page_preview=True)
+    await msg.reply_text(
+        START_TEXT,
+        reply_markup=make_start_keyboard(),
+        disable_web_page_preview=True,
+    )
 
 
 async def handle_ship(update: Update, context: ContextTypes.DEFAULT_TYPE):
