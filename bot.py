@@ -43,6 +43,11 @@ START_TEXT = (
 
 NOT_ENOUGH_TEXT = "😿 آدم کافی ندارید ! لطفا بقیه رو تگ کنید که یه نقطه یا پیام بدن یا حداقل ۳ عضو جور کنید 🙏"
 
+PRIVACY_TEXT = (
+    "خیلی معذرت میخوام ولی باید ادمین شم تا بتونم شیپ کنم:)🙏 "
+    "لطفا منو ادمین(مدیر) کنید تا بتونم شیپ تون کنم و حسابی لذت ببرید🗣"
+)
+
 
 def init_db():
     conn = sqlite3.connect(DB_FILE)
@@ -208,6 +213,25 @@ async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, uid: int)
         return False
 
 
+async def privacy_blocks_reading(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    # True only if: it's a group, privacy mode is ON, and the bot is not an admin there
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        return False
+    try:
+        if context.bot.can_read_all_group_messages:
+            return False
+    except Exception:
+        return False
+    try:
+        me = await context.bot.get_chat_member(chat.id, context.bot.id)
+        if me.status == "administrator":
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def extract_entities_users(update: Update):
     msg = update.effective_message
     if not msg or not msg.entities:
@@ -275,9 +299,12 @@ async def handle_ship(update: Update, context: ContextTypes.DEFAULT_TYPE):
         remain = COOLDOWN_SECONDS - (now - last)
         await msg.reply_text(f"⏳ صبر کن! {remain} ثانیه دیگه دوباره امتحان کن.")
         return
-    pool = get_all_channel_members()
+    pool = get_all_members()
     if len(pool) < MIN_MEMBERS:
-        await msg.reply_text(NOT_ENOUGH_TEXT)
+        if await privacy_blocks_reading(update, context):
+            await msg.reply_text(PRIVACY_TEXT)
+        else:
+            await msg.reply_text(NOT_ENOUGH_TEXT)
         return
     template = random.choice(MESSAGES)
     needed = 3 if template_needs_three(template) else 2
