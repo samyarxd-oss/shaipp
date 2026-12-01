@@ -2,15 +2,14 @@ import json
 import random
 import time
 import html
+import os
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from dotenv import load_dotenv
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
+    CommandHandler,
     MessageHandler,
     ChatMemberHandler,
     CallbackQueryHandler,
@@ -19,16 +18,130 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
-
-import config
-import database as db
+import sqlite3
 
 
-TRIGGER_WORDS = {"شیپ", "/شیپ", "/ship"}
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+CHANNEL_USERNAME = "Magic_playlist"
+MAIN_CHAT_LINK = "https://t.me/emamfam"
+BUTTON_TEXT = "خواستی بیا گپ اصلی ما خوش میگذره🗣"
+MIN_MEMBERS = 2
+COOLDOWN_SECONDS = 60
+MESSAGES_FILE = "messages.json"
+DB_FILE = "data.db"
+
+TRIGGER_WORDS = {"شیپ", "/شیپ", "/ship", "/shaip"}
+
+START_TEXT = (
+    "درود ! من رباتیم‌ که همه رو شیپ میکنم ✌🏻\n"
+    "فقط کافیه منو به گروهت اضافه کنی و از دستور /shaip ، /شیپ ، شیپ استفاده کنی .\n"
+    "چنل دیلی سازنده : @magic_playlist\n"
+    "گپ رسمی مون : @emamfam ."
+)
+
+NOT_ENOUGH_TEXT = "😿 آدم کافی ندارید ! لطفا بقیه رو تگ کنید که یه نقطه یا پیام بدن یا حداقل ۳ عضو جور کنید 🙏"
+
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS members (uid INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT, username TEXT, last_seen INTEGER, sources TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS channel_members (uid INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT, username TEXT, joined_at INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS cooldowns (uid INTEGER PRIMARY KEY, last_ship INTEGER)")
+    conn.commit()
+    conn.close()
+
+
+def save_member(uid, first_name=None, last_name=None, username=None, source="message"):
+    if not uid:
+        return
+    now = int(time.time())
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT sources FROM members WHERE uid = ?", (uid,))
+    row = c.fetchone()
+    if row:
+        old_sources = set((row[0] or "").split(","))
+        old_sources.add(source)
+        new_sources = ",".join(s for s in old_sources if s)
+        c.execute("UPDATE members SET first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name), username = COALESCE(?, username), last_seen = ?, sources = ? WHERE uid = ?", (first_name, last_name, username, now, new_sources, uid))
+    else:
+        c.execute("INSERT INTO members (uid, first_name, last_name, username, last_seen, sources) VALUES (?, ?, ?, ?, ?, ?)", (uid, first_name, last_name, username, now, source))
+    conn.commit()
+    conn.close()
+
+
+def get_all_members():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT uid, first_name, last_name, username FROM members")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def clear_members():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("DELETE FROM members")
+    conn.commit()
+    conn.close()
+
+
+def find_uid_by_username(username):
+    if not username:
+        return None
+    uname = username.lstrip("@").lower()
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT uid FROM members WHERE LOWER(username) = ?", (uname,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def add_channel_member(uid, first_name=None, last_name=None, username=None):
+    if not uid:
+        return
+    now = int(time.time())
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("INSERT INTO channel_members (uid, first_name, last_name, username, joined_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET first_name = COALESCE(excluded.first_name, channel_members.first_name), last_name = COALESCE(excluded.last_name, channel_members.last_name), username = COALESCE(excluded.username, channel_members.username)", (uid, first_name, last_name, username, now))
+    conn.commit()
+    conn.close()
+
+
+def get_all_channel_members():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT uid, first_name, last_name, username FROM channel_members")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_last_ship(uid):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT last_ship FROM cooldowns WHERE uid = ?", (uid,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+def set_last_ship(uid):
+    now = int(time.time())
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("INSERT INTO cooldowns (uid, last_ship) VALUES (?, ?) ON CONFLICT(uid) DO UPDATE SET last_ship = excluded.last_ship", (uid, now))
+    conn.commit()
+    conn.close()
 
 
 def load_messages():
-    with open(config.MESSAGES_FILE, "r", encoding="utf-8") as f:
+    with open(MESSAGES_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -83,18 +196,13 @@ def build_message_text(template, users):
 
 
 def make_keyboard():
-    button = InlineKeyboardButton(
-        text=config.BUTTON_TEXT,
-        url=config.MAIN_CHAT_LINK,
-    )
+    button = InlineKeyboardButton(text=BUTTON_TEXT, url=MAIN_CHAT_LINK)
     return InlineKeyboardMarkup([[button]])
 
 
 async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, uid: int) -> bool:
     try:
-        member = await context.bot.get_chat_member(
-            chat_id="@" + config.CHANNEL_USERNAME, user_id=uid
-        )
+        member = await context.bot.get_chat_member(chat_id="@" + CHANNEL_USERNAME, user_id=uid)
         return member.status in ("member", "administrator", "creator")
     except Exception:
         return False
@@ -107,100 +215,80 @@ def extract_entities_users(update: Update):
     for ent in msg.entities:
         if ent.type == "text_mention" and ent.user:
             u = ent.user
-            db.save_member(u.id, u.first_name, u.last_name, u.username, source="text_mention")
+            save_member(u.id, u.first_name, u.last_name, u.username, source="text_mention")
         elif ent.type == "mention":
             text = msg.text or ""
             mention_text = text[ent.offset: ent.offset + ent.length]
-            uid = db.find_uid_by_username(mention_text)
+            uid = find_uid_by_username(mention_text)
             if uid:
-                db.save_member(uid, source="mention")
+                save_member(uid, source="mention")
 
 
 async def track_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg:
         return
-
     if msg.from_user and not msg.from_user.is_bot:
         u = msg.from_user
-        db.save_member(u.id, u.first_name, u.last_name, u.username, source="message")
-
+        save_member(u.id, u.first_name, u.last_name, u.username, source="message")
     if msg.new_chat_members:
         for u in msg.new_chat_members:
             if not u.is_bot:
-                db.save_member(u.id, u.first_name, u.last_name, u.username, source="new_member")
-
+                save_member(u.id, u.first_name, u.last_name, u.username, source="new_member")
     if msg.reply_to_message and msg.reply_to_message.from_user:
         u = msg.reply_to_message.from_user
         if not u.is_bot:
-            db.save_member(u.id, u.first_name, u.last_name, u.username, source="reply")
-
+            save_member(u.id, u.first_name, u.last_name, u.username, source="reply")
     if msg.forward_from and not msg.forward_from.is_bot:
         u = msg.forward_from
-        db.save_member(u.id, u.first_name, u.last_name, u.username, source="forward")
-
+        save_member(u.id, u.first_name, u.last_name, u.username, source="forward")
     extract_entities_users(update)
+
+
+async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg:
+        return
+    await msg.reply_text(START_TEXT, disable_web_page_preview=True)
 
 
 async def handle_ship(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or not msg.text:
         return
-
     text = msg.text.strip()
+    if text.startswith("/"):
+        text = text.split("@")[0]
     if text not in TRIGGER_WORDS:
         return
-
     user = update.effective_user
     if not user or user.is_bot:
         return
-
-    db.save_member(user.id, user.first_name, user.last_name, user.username, source="message")
-
+    save_member(user.id, user.first_name, user.last_name, user.username, source="message")
     if not await check_channel_membership(context, user.id):
-        await msg.reply_text(
-            f"⚠️ برای استفاده از شیپ، اول عضو کانال ما شو:\n"
-            f"https://t.me/{config.CHANNEL_USERNAME}",
-            disable_web_page_preview=True,
-        )
+        await msg.reply_text(f"⚠️ برای استفاده از شیپ، اول عضو کانال ما شو:\nhttps://t.me/{CHANNEL_USERNAME}", disable_web_page_preview=True)
         return
-
-    db.add_channel_member(user.id, user.first_name, user.last_name, user.username)
-
+    add_channel_member(user.id, user.first_name, user.last_name, user.username)
     now = int(time.time())
-    last = db.get_last_ship(user.id)
-    if now - last < config.COOLDOWN_SECONDS:
-        remain = config.COOLDOWN_SECONDS - (now - last)
+    last = get_last_ship(user.id)
+    if now - last < COOLDOWN_SECONDS:
+        remain = COOLDOWN_SECONDS - (now - last)
         await msg.reply_text(f"⏳ صبر کن! {remain} ثانیه دیگه دوباره امتحان کن.")
         return
-
-    pool = db.get_all_channel_members()
-    if len(pool) < config.MIN_MEMBERS:
-        await msg.reply_text(
-            "😕 هنوز آدم کافی تأیید نشده که بخوام شیپ کنم!\n"
-            "بذار بقیه هم بیان شیپ کنن."
-        )
+    pool = get_all_channel_members()
+    if len(pool) < MIN_MEMBERS:
+        await msg.reply_text(NOT_ENOUGH_TEXT)
         return
-
     template = random.choice(MESSAGES)
     needed = 3 if template_needs_three(template) else 2
-
     if len(pool) < needed:
         template = random.choice(TWO_PERSON_MESSAGES)
         needed = 2
-
     chosen = random.sample(pool, needed)
     result_text = build_message_text(template, chosen)
-
-    await msg.reply_text(
-        result_text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=make_keyboard(),
-        disable_web_page_preview=True,
-    )
-
-    db.set_last_ship(user.id)
-    db.clear_members()
+    await msg.reply_text(result_text, parse_mode=ParseMode.HTML, reply_markup=make_keyboard(), disable_web_page_preview=True)
+    set_last_ship(user.id)
+    clear_members()
 
 
 async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -209,21 +297,21 @@ async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     u = cm.new_chat_member.user
     if u and not u.is_bot:
-        db.save_member(u.id, u.first_name, u.last_name, u.username, source="chat_member")
+        save_member(u.id, u.first_name, u.last_name, u.username, source="chat_member")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if q and q.from_user and not q.from_user.is_bot:
         u = q.from_user
-        db.save_member(u.id, u.first_name, u.last_name, u.username, source="callback")
+        save_member(u.id, u.first_name, u.last_name, u.username, source="callback")
 
 
 async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pa = update.poll_answer
     if pa and pa.user and not pa.user.is_bot:
         u = pa.user
-        db.save_member(u.id, u.first_name, u.last_name, u.username, source="poll")
+        save_member(u.id, u.first_name, u.last_name, u.username, source="poll")
 
 
 async def on_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -232,31 +320,25 @@ async def on_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if mr.user and not mr.user.is_bot:
         u = mr.user
-        db.save_member(u.id, u.first_name, u.last_name, u.username, source="reaction")
+        save_member(u.id, u.first_name, u.last_name, u.username, source="reaction")
 
 
 async def post_init(app: Application):
-    db.init_db()
+    init_db()
 
 
 def main():
-    db.init_db()
-
-    app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
-
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(MessageReactionHandler(on_reaction))
-
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, track_message), group=0)
     app.add_handler(MessageHandler(filters.COMMAND, track_message), group=0)
+    app.add_handler(CommandHandler("start", handle_start), group=1)
     app.add_handler(MessageHandler(filters.TEXT, handle_ship), group=1)
-
-    app.run_polling(
-        allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
-    )
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
