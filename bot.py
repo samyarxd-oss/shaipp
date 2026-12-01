@@ -13,7 +13,6 @@ from telegram.ext import (
     MessageHandler,
     ChatMemberHandler,
     CallbackQueryHandler,
-    PollAnswerHandler,
     MessageReactionHandler,
     ContextTypes,
     filters,
@@ -29,6 +28,9 @@ CHANNEL_USERNAME = "Magic_playlist"
 MAIN_CHAT_LINK = "https://t.me/emamfam"
 BUTTON_TEXT = "خواستی بیا گپ اصلی ما خوش میگذره🗣"
 ADD_TO_GROUP_TEXT = "➕ افزودن ربات به گروه"
+JOIN_BUTTON_TEXT = "📢 عضویت در کانال"
+JOINED_BUTTON_TEXT = "✅ عضو شدم"
+JOIN_PROMPT_TTL = 120
 MIN_MEMBERS = 2
 COOLDOWN_SECONDS = 60
 MESSAGES_FILE = "messages.json"
@@ -50,60 +52,64 @@ PRIVACY_TEXT = (
     "لطفا منو ادمین(مدیر) کنید تا بتونم شیپ تون کنم و حسابی لذت ببرید🗣"
 )
 
+JOIN_TEXT = "⚠️ برای استفاده از شیپ، اول عضو کانال ما شو 👇"
+
+PRIVATE_TEXT = "🙂 شیپ فقط تو گروه کار می‌کنه! منو به گروهت اضافه کن و اونجا بزن شیپ."
+
 
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("CREATE TABLE IF NOT EXISTS members (uid INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT, username TEXT, last_seen INTEGER, sources TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS chat_members (chat_id INTEGER, uid INTEGER, first_name TEXT, last_name TEXT, username TEXT, last_seen INTEGER, sources TEXT, PRIMARY KEY (chat_id, uid))")
     c.execute("CREATE TABLE IF NOT EXISTS channel_members (uid INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT, username TEXT, joined_at INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS cooldowns (uid INTEGER PRIMARY KEY, last_ship INTEGER)")
     conn.commit()
     conn.close()
 
 
-def save_member(uid, first_name=None, last_name=None, username=None, source="message"):
-    if not uid:
+def save_member(chat_id, uid, first_name=None, last_name=None, username=None, source="message"):
+    if not chat_id or not uid:
         return
     now = int(time.time())
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("SELECT sources FROM members WHERE uid = ?", (uid,))
+    c.execute("SELECT sources FROM chat_members WHERE chat_id = ? AND uid = ?", (chat_id, uid))
     row = c.fetchone()
     if row:
         old_sources = set((row[0] or "").split(","))
         old_sources.add(source)
         new_sources = ",".join(s for s in old_sources if s)
-        c.execute("UPDATE members SET first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name), username = COALESCE(?, username), last_seen = ?, sources = ? WHERE uid = ?", (first_name, last_name, username, now, new_sources, uid))
+        c.execute("UPDATE chat_members SET first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name), username = COALESCE(?, username), last_seen = ?, sources = ? WHERE chat_id = ? AND uid = ?", (first_name, last_name, username, now, new_sources, chat_id, uid))
     else:
-        c.execute("INSERT INTO members (uid, first_name, last_name, username, last_seen, sources) VALUES (?, ?, ?, ?, ?, ?)", (uid, first_name, last_name, username, now, source))
+        c.execute("INSERT INTO chat_members (chat_id, uid, first_name, last_name, username, last_seen, sources) VALUES (?, ?, ?, ?, ?, ?, ?)", (chat_id, uid, first_name, last_name, username, now, source))
     conn.commit()
     conn.close()
 
 
-def get_all_members():
+def get_all_members(chat_id):
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("SELECT uid, first_name, last_name, username FROM members")
+    c.execute("SELECT uid, first_name, last_name, username FROM chat_members WHERE chat_id = ?", (chat_id,))
     rows = c.fetchall()
     conn.close()
     return rows
 
 
-def clear_members():
+def clear_members(chat_id):
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("DELETE FROM members")
+    c.execute("DELETE FROM chat_members WHERE chat_id = ?", (chat_id,))
     conn.commit()
     conn.close()
 
 
-def find_uid_by_username(username):
+def find_uid_by_username(chat_id, username):
     if not username:
         return None
     uname = username.lstrip("@").lower()
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("SELECT uid FROM members WHERE LOWER(username) = ?", (uname,))
+    c.execute("SELECT uid FROM chat_members WHERE chat_id = ? AND LOWER(username) = ?", (chat_id, uname))
     row = c.fetchone()
     conn.close()
     return row[0] if row else None
@@ -118,15 +124,6 @@ def add_channel_member(uid, first_name=None, last_name=None, username=None):
     c.execute("INSERT INTO channel_members (uid, first_name, last_name, username, joined_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET first_name = COALESCE(excluded.first_name, channel_members.first_name), last_name = COALESCE(excluded.last_name, channel_members.last_name), username = COALESCE(excluded.username, channel_members.username)", (uid, first_name, last_name, username, now))
     conn.commit()
     conn.close()
-
-
-def get_all_channel_members():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT uid, first_name, last_name, username FROM channel_members")
-    rows = c.fetchall()
-    conn.close()
-    return rows
 
 
 def get_last_ship(uid):
@@ -145,6 +142,12 @@ def set_last_ship(uid):
     c.execute("INSERT INTO cooldowns (uid, last_ship) VALUES (?, ?) ON CONFLICT(uid) DO UPDATE SET last_ship = excluded.last_ship", (uid, now))
     conn.commit()
     conn.close()
+
+
+def remember(chat, u, source):
+    if not chat or chat.type == "private" or not u or u.is_bot:
+        return
+    save_member(chat.id, u.id, u.first_name, u.last_name, u.username, source)
 
 
 def load_messages():
@@ -213,6 +216,13 @@ def make_start_keyboard():
     return InlineKeyboardMarkup([[button]])
 
 
+def make_join_keyboard(uid):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(text=JOIN_BUTTON_TEXT, url=f"https://t.me/{CHANNEL_USERNAME}")],
+        [InlineKeyboardButton(text=JOINED_BUTTON_TEXT, callback_data=f"joined:{uid}")],
+    ])
+
+
 async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, uid: int) -> bool:
     try:
         member = await context.bot.get_chat_member(chat_id="@" + CHANNEL_USERNAME, user_id=uid)
@@ -240,41 +250,107 @@ async def privacy_blocks_reading(update: Update, context: ContextTypes.DEFAULT_T
     return True
 
 
-def extract_entities_users(update: Update):
-    msg = update.effective_message
-    if not msg or not msg.entities:
+# ---------- forced-join prompt (glass buttons, auto-removed) ----------
+
+def prompts(context):
+    return context.bot_data.setdefault("join_prompts", {})
+
+
+async def delete_join_prompt(context, chat_id, uid):
+    mid = prompts(context).pop((chat_id, uid), None)
+    if mid:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
+
+async def auto_delete_prompt(context: ContextTypes.DEFAULT_TYPE):
+    data = context.job.data
+    key = (data["chat_id"], data["uid"])
+    store = prompts(context)
+    if store.get(key) == data["message_id"]:
+        store.pop(key, None)
+        try:
+            await context.bot.delete_message(chat_id=data["chat_id"], message_id=data["message_id"])
+        except Exception:
+            pass
+
+
+async def send_join_prompt(msg, context, uid):
+    chat_id = msg.chat_id
+    await delete_join_prompt(context, chat_id, uid)
+    sent = await msg.reply_text(
+        JOIN_TEXT,
+        reply_markup=make_join_keyboard(uid),
+        disable_web_page_preview=True,
+    )
+    prompts(context)[(chat_id, uid)] = sent.message_id
+    if context.job_queue:
+        context.job_queue.run_once(
+            auto_delete_prompt,
+            JOIN_PROMPT_TTL,
+            data={"chat_id": chat_id, "uid": uid, "message_id": sent.message_id},
+        )
+
+
+async def on_joined(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not q or not q.data:
+        return
+    try:
+        owner = int(q.data.split(":", 1)[1])
+    except Exception:
+        await q.answer()
+        return
+    if q.from_user.id != owner:
+        await q.answer("این دکمه برای تو نیست 🙂")
+        return
+    if await check_channel_membership(context, owner):
+        u = q.from_user
+        add_channel_member(u.id, u.first_name, u.last_name, u.username)
+        await q.answer("✅ تایید شد! حالا دوباره شیپ رو بزن")
+        if q.message:
+            prompts(context).pop((q.message.chat.id, owner), None)
+            try:
+                await q.message.delete()
+            except Exception:
+                pass
+    else:
+        await q.answer("❌ هنوز عضو کانال نشدی!", show_alert=True)
+
+
+# ---------- tracking ----------
+
+def extract_entities_users(chat, msg):
+    if not msg.entities:
         return
     for ent in msg.entities:
         if ent.type == "text_mention" and ent.user:
-            u = ent.user
-            save_member(u.id, u.first_name, u.last_name, u.username, source="text_mention")
+            remember(chat, ent.user, "text_mention")
         elif ent.type == "mention":
             text = msg.text or ""
             mention_text = text[ent.offset: ent.offset + ent.length]
-            uid = find_uid_by_username(mention_text)
+            uid = find_uid_by_username(chat.id, mention_text)
             if uid:
-                save_member(uid, source="mention")
+                save_member(chat.id, uid, source="mention")
 
 
 async def track_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
-    if not msg:
+    chat = update.effective_chat
+    if not msg or not chat or chat.type == "private":
         return
-    if msg.from_user and not msg.from_user.is_bot:
-        u = msg.from_user
-        save_member(u.id, u.first_name, u.last_name, u.username, source="message")
+    remember(chat, msg.from_user, "message")
     if msg.new_chat_members:
         for u in msg.new_chat_members:
-            if not u.is_bot:
-                save_member(u.id, u.first_name, u.last_name, u.username, source="new_member")
-    if msg.reply_to_message and msg.reply_to_message.from_user:
-        u = msg.reply_to_message.from_user
-        if not u.is_bot:
-            save_member(u.id, u.first_name, u.last_name, u.username, source="reply")
-    if msg.forward_from and not msg.forward_from.is_bot:
-        u = msg.forward_from
-        save_member(u.id, u.first_name, u.last_name, u.username, source="forward")
-    extract_entities_users(update)
+            remember(chat, u, "new_member")
+    if msg.reply_to_message:
+        remember(chat, msg.reply_to_message.from_user, "reply")
+    origin = getattr(msg, "forward_origin", None)
+    if origin is not None:
+        remember(chat, getattr(origin, "sender_user", None), "forward")
+    extract_entities_users(chat, msg)
 
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -298,12 +374,17 @@ async def handle_ship(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text not in TRIGGER_WORDS:
         return
     user = update.effective_user
-    if not user or user.is_bot:
+    chat = update.effective_chat
+    if not user or user.is_bot or not chat:
         return
-    save_member(user.id, user.first_name, user.last_name, user.username, source="message")
+    if chat.type == "private":
+        await msg.reply_text(PRIVATE_TEXT, reply_markup=make_start_keyboard())
+        return
+    remember(chat, user, "message")
     if not await check_channel_membership(context, user.id):
-        await msg.reply_text(f"⚠️ برای استفاده از شیپ، اول عضو کانال ما شو:\nhttps://t.me/{CHANNEL_USERNAME}", disable_web_page_preview=True)
+        await send_join_prompt(msg, context, user.id)
         return
+    await delete_join_prompt(context, chat.id, user.id)
     add_channel_member(user.id, user.first_name, user.last_name, user.username)
     now = int(time.time())
     last = get_last_ship(user.id)
@@ -311,7 +392,7 @@ async def handle_ship(update: Update, context: ContextTypes.DEFAULT_TYPE):
         remain = COOLDOWN_SECONDS - (now - last)
         await msg.reply_text(f"⏳ صبر کن! {remain} ثانیه دیگه دوباره امتحان کن.")
         return
-    pool = get_all_members()
+    pool = get_all_members(chat.id)
     if len(pool) < MIN_MEMBERS:
         if await privacy_blocks_reading(update, context):
             await msg.reply_text(PRIVACY_TEXT)
@@ -327,39 +408,29 @@ async def handle_ship(update: Update, context: ContextTypes.DEFAULT_TYPE):
     result_text = build_message_text(template, chosen)
     await msg.reply_text(result_text, parse_mode=ParseMode.HTML, reply_markup=make_keyboard(), disable_web_page_preview=True)
     set_last_ship(user.id)
-    clear_members()
+    clear_members(chat.id)
 
 
 async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cm = update.chat_member
     if not cm:
         return
-    u = cm.new_chat_member.user
-    if u and not u.is_bot:
-        save_member(u.id, u.first_name, u.last_name, u.username, source="chat_member")
+    remember(cm.chat, cm.new_chat_member.user, "chat_member")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if q and q.from_user and not q.from_user.is_bot:
-        u = q.from_user
-        save_member(u.id, u.first_name, u.last_name, u.username, source="callback")
-
-
-async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    pa = update.poll_answer
-    if pa and pa.user and not pa.user.is_bot:
-        u = pa.user
-        save_member(u.id, u.first_name, u.last_name, u.username, source="poll")
+    if not q or not q.from_user:
+        return
+    chat = q.message.chat if q.message else None
+    remember(chat, q.from_user, "callback")
 
 
 async def on_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mr = update.message_reaction
     if not mr:
         return
-    if mr.user and not mr.user.is_bot:
-        u = mr.user
-        save_member(u.id, u.first_name, u.last_name, u.username, source="reaction")
+    remember(mr.chat, mr.user, "reaction")
 
 
 async def post_init(app: Application):
@@ -370,8 +441,8 @@ def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(on_joined, pattern=r"^joined:"))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(PollAnswerHandler(on_poll_answer))
     app.add_handler(MessageReactionHandler(on_reaction))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, track_message), group=0)
     app.add_handler(MessageHandler(filters.COMMAND, track_message), group=0)
