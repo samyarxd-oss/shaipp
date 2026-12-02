@@ -31,6 +31,7 @@ ADD_TO_GROUP_TEXT = "افزودن ربات به گروه خودت(منو به گ
 JOIN_BUTTON_TEXT = "📢 عضویت در کانال"
 JOINED_BUTTON_TEXT = "✅ عضو شدم"
 JOIN_PROMPT_TTL = 120
+JOIN_RECHECK_SECONDS = 300
 MIN_MEMBERS = 2
 COOLDOWN_SECONDS = 60
 MESSAGES_FILE = "messages.json"
@@ -55,6 +56,12 @@ PRIVACY_TEXT = (
 JOIN_TEXT = "⚠️ برای استفاده از شیپ، اول عضو کانال ما شو 👇"
 
 PRIVATE_TEXT = "🙂 شیپ فقط تو گروه کار می‌کنه! منو به گروهت اضافه کن و اونجا بزن شیپ."
+
+WELCOME_TEXT = (
+    "درود {name} 👋\n"
+    "به گپمون خوش اومدی 🗣\n"
+    "من ربات شیپرم‌ ، شیپ تون میکنم🙏"
+)
 
 
 def init_db():
@@ -218,6 +225,12 @@ def make_start_keyboard():
     return InlineKeyboardMarkup([[button]])
 
 
+def make_welcome_keyboard():
+    add_url = f"https://t.me/{BOT_USERNAME}?startgroup=true&admin=invite_users"
+    button = InlineKeyboardButton(text=ADD_TO_GROUP_TEXT, url=add_url)
+    return InlineKeyboardMarkup([[button]])
+
+
 def make_join_keyboard(uid):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(text=JOIN_BUTTON_TEXT, url=f"https://t.me/{CHANNEL_USERNAME}")],
@@ -258,6 +271,10 @@ def prompts(context):
     return context.bot_data.setdefault("join_prompts", {})
 
 
+def last_prompted(context):
+    return context.bot_data.setdefault("join_prompt_times", {})
+
+
 async def delete_join_prompt(context, chat_id, uid):
     mid = prompts(context).pop((chat_id, uid), None)
     if mid:
@@ -288,6 +305,7 @@ async def send_join_prompt(msg, context, uid):
         disable_web_page_preview=True,
     )
     prompts(context)[(chat_id, uid)] = sent.message_id
+    last_prompted(context)[(chat_id, uid)] = time.time()
     if context.job_queue:
         context.job_queue.run_once(
             auto_delete_prompt,
@@ -338,6 +356,20 @@ def extract_entities_users(chat, msg):
                 save_member(chat.id, uid, source="mention")
 
 
+async def maybe_prompt_join(msg, context, chat, user):
+    """Check channel membership on ordinary group messages and nudge if not joined."""
+    if not chat or chat.type == "private" or not user or user.is_bot:
+        return
+    key = (chat.id, user.id)
+    last = last_prompted(context).get(key, 0)
+    if time.time() - last < JOIN_RECHECK_SECONDS:
+        return
+    if await check_channel_membership(context, user.id):
+        add_channel_member(user.id, user.first_name, user.last_name, user.username)
+        return
+    await send_join_prompt(msg, context, user.id)
+
+
 async def track_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -346,13 +378,22 @@ async def track_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     remember(chat, msg.from_user, "message")
     if msg.new_chat_members:
         for u in msg.new_chat_members:
+            if u.is_bot:
+                continue
             remember(chat, u, "new_member")
+            name = html.escape(u.first_name or (u.username and "@" + u.username) or "دوست")
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=WELCOME_TEXT.format(name=name),
+                reply_markup=make_welcome_keyboard(),
+            )
     if msg.reply_to_message:
         remember(chat, msg.reply_to_message.from_user, "reply")
     origin = getattr(msg, "forward_origin", None)
     if origin is not None:
         remember(chat, getattr(origin, "sender_user", None), "forward")
     extract_entities_users(chat, msg)
+    await maybe_prompt_join(msg, context, chat, msg.from_user)
 
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
