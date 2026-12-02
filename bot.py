@@ -27,7 +27,7 @@ BOT_USERNAME = "shiper_robot"
 CHANNEL_USERNAME = "Magic_playlist"
 MAIN_CHAT_LINK = "https://t.me/emamfam"
 BUTTON_TEXT = "خواستی بیا گپ اصلی ما خوش میگذره🗣"
-ADD_TO_GROUP_TEXT = "➕ افزودن ربات به گروه"
+ADD_TO_GROUP_TEXT = "افزودن ربات به گروه خودت(منو به گروهت اضافه کن)✅️"
 JOIN_BUTTON_TEXT = "📢 عضویت در کانال"
 JOINED_BUTTON_TEXT = "✅ عضو شدم"
 JOIN_PROMPT_TTL = 120
@@ -207,7 +207,9 @@ def build_message_text(template, users):
 
 def make_keyboard():
     button = InlineKeyboardButton(text=BUTTON_TEXT, url=MAIN_CHAT_LINK)
-    return InlineKeyboardMarkup([[button]])
+    add_url = f"https://t.me/{BOT_USERNAME}?startgroup=true&admin=invite_users"
+    add_button = InlineKeyboardButton(text=ADD_TO_GROUP_TEXT, url=add_url)
+    return InlineKeyboardMarkup([[button], [add_button]])
 
 
 def make_start_keyboard():
